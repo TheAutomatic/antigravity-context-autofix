@@ -8,12 +8,12 @@ Patch the local Antigravity backend to lift the default 256K context cap for sup
 
 | System | Backend architecture / format | Intended clients | Validation |
 |---|---|---|---|
-| Windows | x86_64 / PE | Antigravity IDE, Antigravity Desktop, agy CLI | Locally verified on IDE / CLI (`agy.exe` 1.4.12 & 1.5.0) and Desktop (`language_server.exe`): patching, startup and new request window |
-| Windows | ARM64 / PE | Outside the expected scope for now | Unvalidated; compatibility is not guaranteed |
-| Linux | x86_64 / ELF (incl. PIE/ET_DYN & static musl) | agy CLI; IDE / Desktop installations using a compatible backend | Verified on Arch Linux (rolling, glibc 2.44) against agy 1.5.5 & 1.5.6 and Desktop `language_server`, and on Debian 12 x86_64 against official `agy` 1.5.9 (glibc PIE and musl `ET_EXEC`): patching, startup and exact restore. On PIE builds moduledata and data-segment function pointers are zero in-file; text base and host pointer checks use `.rela.dyn` / `PT_DYNAMIC` `R_X86_64_RELATIVE` addends |
-| Linux | ARM64 (aarch64) / ELF (incl. PIE/ET_DYN) | agy CLI; IDE / Desktop installations using a compatible backend | Patch support implemented (incl. `.rela.dyn` / `PT_DYNAMIC` `R_AARCH64_RELATIVE` parsing) and verified against official `agy` 1.5.9 Linux ARM64 PIE binary analysis; live execution on ARM64 hardware not yet verified |
-| macOS | ARM64 (Apple Silicon) / thin Mach-O | Antigravity IDE, agy CLI | Locally verified on IDE / CLI (`agy` 1.4.12 & 1.5.0): patching, signing, startup and new request window; also verified against `agy` 1.5.9 |
-| macOS | x86_64 (Intel) / thin Mach-O | Antigravity Desktop, IDE, agy CLI | Verified on Desktop (`language_server` 2.29.0): patching, signing, startup and 1M context window; also verified against `agy` 1.5.9 |
+| Windows | x86_64 / PE | Antigravity IDE, Antigravity Desktop, agy CLI | Locally verified on IDE / CLI (`agy.exe` 1.4.12 & 1.5.0) and Desktop (`language_server.exe`): patching, startup and new request window; also verified on Linux against official `agy.exe` 1.5.25 and Desktop 2.38.0 `language_server.exe` PE binaries (structure, 512K/734K patching, and exact restore; live execution of 1.5.25 / 2.38.0 on Windows not yet verified) |
+| Windows | ARM64 / PE | agy CLI; Desktop installations using a compatible backend (untested on live hardware) | Verified on Linux against official `agy.exe` 1.5.25 and Desktop 2.38.0 `language_server.exe` Windows ARM64 PE binaries (structure, 512K/734K patching, and exact restore); live execution on Windows ARM64 hardware not yet verified |
+| Linux | x86_64 / ELF (incl. PIE/ET_DYN & static musl) | agy CLI; IDE / Desktop installations using a compatible backend | Verified on Arch Linux (rolling, glibc 2.44) against agy 1.5.5 & 1.5.6 and Desktop `language_server`, on Debian 12 x86_64 against official `agy` 1.5.9 (glibc PIE and musl `ET_EXEC`), and on Ubuntu 24.04 x86_64 against official `agy` 1.5.25 (glibc PIE and musl `ET_EXEC`) and Desktop 2.38.0 `language_server`: 512K/734K patching, startup (`--version`/`--help`), and exact restore. On PIE builds moduledata and data-segment function pointers are zero in-file; text base and host pointer checks use `.rela.dyn` / `PT_DYNAMIC` `R_X86_64_RELATIVE` addends |
+| Linux | ARM64 (aarch64) / ELF (incl. PIE/ET_DYN) | agy CLI; IDE / Desktop installations using a compatible backend | Patch support implemented (incl. `.rela.dyn` / `PT_DYNAMIC` `R_AARCH64_RELATIVE` parsing) and verified against official `agy` 1.5.9, 1.5.25, and Desktop 2.38.0 `language_server` Linux ARM64 PIE binaries (structure, 512K/734K patching, and exact restore); live execution on ARM64 hardware not yet verified |
+| macOS | ARM64 (Apple Silicon) / thin Mach-O | Antigravity IDE, Desktop, agy CLI | Locally verified on IDE / CLI (`agy` 1.4.12 & 1.5.0): patching, signing, startup and new request window; also verified on Linux against official `agy` 1.5.9, 1.5.25, and Desktop 2.38.0 `language_server` binaries (structure and 512K/734K byte-patch validation; live `codesign`/execution of 1.5.25 / 2.38.0 on macOS not yet verified) |
+| macOS | x86_64 (Intel) / thin Mach-O | Antigravity Desktop, IDE, agy CLI | Verified on Desktop (`language_server` 2.29.0): patching, signing, startup and 1M context window; also verified on Linux against official `agy` 1.5.9, 1.5.25, and Desktop 2.38.0 `language_server` binaries (structure and 512K/734K byte-patch validation; live `codesign`/execution of 1.5.25 / 2.38.0 on macOS not yet verified) |
 | macOS | Universal Mach-O | Unsupported | The parser only supports thin Mach-O (use lipo to extract thin slices if needed) |
 
 Each backend must pass local structural checks; compatibility across all versions is not guaranteed. Intended clients do not imply that every installation layout has been tested.
@@ -83,7 +83,7 @@ Linux matches /proc/PID/exe paths to avoid truncated process names. Windows / ma
 
 On every system, discovery starts with the current user's .gemini/bin and .local/bin directories and PATH, then checks Antigravity-named products in these directories:
 
-- Windows: LOCALAPPDATA/Programs, ProgramFiles and ProgramFiles(x86).
+- Windows: LOCALAPPDATA/agy/bin (`agy.exe`), LOCALAPPDATA/Programs, ProgramFiles and ProgramFiles(x86).
 - macOS: /Applications and ~/Applications.
 - Linux: /opt, /usr/share, /usr/lib and ~/.local/share.
 
@@ -152,7 +152,7 @@ Thanks to [@lmxxf](https://github.com/lmxxf) for the investigation and patch str
 - [ARM64 maintenance notes](https://github.com/lmxxf/antigravity-context-fix/blob/main/arm-linux/readme.md)
 - [Original investigation](https://github.com/lmxxf/ai-theorys-study/blob/main/wechat/340-A.md)
 
-Upstream absolute offsets are build-specific. This script relocates functions using Go pclntab and decodes getter field offsets, handling ordinary address movement and changes such as max_token_limit +16 to +12 in 1.4.7. ARM64 model getters support LDR and LDRSW; both x86_64 and ARM64 config exits and budget assignments support the 1.4.12 and 1.5.0 compiler layouts.
+Upstream absolute offsets are build-specific. This script relocates functions using Go pclntab and decodes getter field offsets, handling ordinary address movement and changes such as max_token_limit +16 to +12 in 1.4.7. ARM64 model getters support LDR and LDRSW; both x86_64 and ARM64 config exits and budget assignments support the 1.4.12 and 1.5.0 compiler layouts, as well as the `internal/hooks/hooks.checkpointNeeded` package path, `workflowSpecFromParsed` per-file cap site, and `applyTruncation` (including the x86_64 `xor edi, edi` call-site layout) introduced in `agy` 1.5.25 / Desktop 2.38.0.
 
 Future builds are not guaranteed. Symbols, table formats, instruction patterns, model IDs, return conventions and protobuf fields remain assumptions. The ARM64 entry check accepts both stack-check layouts (with and without the frame subtraction); an unrecognised prologue is refused unless a backup manifest or the trusted-backup path confirms the bytes. The trampoline host is chosen per build: if every `(*CheckpointConfig).*` method is referenced or too small, patching is refused with the rejection reasons and **never** falls back to short-circuiting `hooks.checkpointNeeded`. Unsupported changes require code adaptation, not old offsets or removed validation. Structural compatibility is not real-request validation.
 

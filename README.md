@@ -8,12 +8,12 @@
 
 | 系统 | 后端架构 / 格式 | 预期适用客户端 | 验证情况 |
 |---|---|---|---|
-| Windows | x86_64 / PE | Antigravity IDE、Antigravity Desktop、agy CLI | 本机 IDE / CLI (`agy.exe` 1.4.12 & 1.5.0) 与 Desktop (`language_server.exe`) 已实测修改、启动与新请求窗口 |
-| Windows | ARM64 / PE | 暂不列入预期范围 | 未验证，不保证适配 |
-| Linux | x86_64 / ELF（含 PIE/ET_DYN 与静态 musl） | agy CLI；使用兼容后端的 IDE / Desktop 安装 | 已实测：Arch Linux（rolling，glibc 2.44）上对 agy 1.5.5 & 1.5.6 与 Desktop `language_server`，以及 Debian 12 x86_64 上对官方 `agy` 1.5.9（glibc PIE 与 musl `ET_EXEC`）完成补丁、启动与恢复验证。PIE 构建的 moduledata 与数据段函数指针在文件中为 0，现通过 `.rela.dyn` / `PT_DYNAMIC` 的 `R_X86_64_RELATIVE` 附加数恢复并做宿主引用校验 |
-| Linux | ARM64（aarch64）/ ELF（含 PIE/ET_DYN） | agy CLI；使用兼容后端的 IDE / Desktop 安装 | 已实现补丁支持（含 `.rela.dyn` / `PT_DYNAMIC` 的 `R_AARCH64_RELATIVE` 解析），并已通过官方 `agy` 1.5.9 Linux ARM64 PIE 实包结构与补丁分析验证；尚未在 ARM64 实机运行请求验证 |
-| macOS | ARM64（Apple Silicon）/ 薄格式 Mach-O | Antigravity IDE、agy CLI | 本机 IDE / CLI (`agy` 1.4.12 & 1.5.0) 已实测修改、签名、启动与新请求窗口；并通过 `agy` 1.5.9 实包验证 |
-| macOS | x86_64（Intel）/ 薄格式 Mach-O | Antigravity Desktop、IDE、agy CLI | 本机 Desktop (`language_server` 2.29.0) 实测修改、签名、启动与 1M 窗口生效；并通过 `agy` 1.5.9 实包验证 |
+| Windows | x86_64 / PE | Antigravity IDE、Antigravity Desktop、agy CLI | 本机 IDE / CLI (`agy.exe` 1.4.12 & 1.5.0) 与 Desktop (`language_server.exe`) 已实测修改、启动与新请求窗口；已在 Linux 上完成官方 `agy.exe` 1.5.25 与 Desktop 2.38.0 `language_server.exe` 实包结构、512K/734K 补丁与精确恢复验证（尚未在 Windows 实机启动 1.5.25 / 2.38.0） |
+| Windows | ARM64 / PE | agy CLI；使用兼容后端的 Desktop 安装（未经实机启动） | 已在 Linux 上完成官方 `agy.exe` 1.5.25 与 Desktop 2.38.0 `language_server.exe` Windows ARM64 PE 实包结构、512K/734K 补丁与精确恢复验证；尚未在 Windows ARM64 实机运行与请求验证 |
+| Linux | x86_64 / ELF（含 PIE/ET_DYN 与静态 musl） | agy CLI；使用兼容后端的 IDE / Desktop 安装 | 已实测：Arch Linux（rolling，glibc 2.44）上对 agy 1.5.5 & 1.5.6 与 Desktop `language_server`，Debian 12 x86_64 上对官方 `agy` 1.5.9（glibc PIE 与 musl `ET_EXEC`），以及 Ubuntu 24.04 x86_64 上对官方 `agy` 1.5.25（glibc PIE 与 musl `ET_EXEC`）和 Desktop 2.38.0 `language_server` 完成 512K/734K 补丁、启动（`--version`/`--help`）与精确恢复验证。PIE 构建的 moduledata 与数据段函数指针在文件中为 0，现通过 `.rela.dyn` / `PT_DYNAMIC` 的 `R_X86_64_RELATIVE` 附加数恢复并做宿主引用校验 |
+| Linux | ARM64（aarch64）/ ELF（含 PIE/ET_DYN） | agy CLI；使用兼容后端的 IDE / Desktop 安装 | 已实现补丁支持（含 `.rela.dyn` / `PT_DYNAMIC` 的 `R_AARCH64_RELATIVE` 解析），并已通过官方 `agy` 1.5.9、1.5.25 及 Desktop 2.38.0 `language_server` Linux ARM64 PIE 实包结构、512K/734K 补丁与精确恢复验证；尚未在 ARM64 实机运行请求验证 |
+| macOS | ARM64（Apple Silicon）/ 薄格式 Mach-O | Antigravity IDE、Desktop、agy CLI | 本机 IDE / CLI (`agy` 1.4.12 & 1.5.0) 已实测修改、签名、启动与新请求窗口；已在 Linux 上通过官方 `agy` 1.5.9、1.5.25 与 Desktop 2.38.0 `language_server` 实包结构与 512K/734K 字节补丁校验（1.5.25 / 2.38.0 未在 macOS 实机签名运行） |
+| macOS | x86_64（Intel）/ 薄格式 Mach-O | Antigravity Desktop、IDE、agy CLI | 本机 Desktop (`language_server` 2.29.0) 实测修改、签名、启动与 1M 窗口生效；已在 Linux 上通过官方 `agy` 1.5.9、1.5.25 与 Desktop 2.38.0 `language_server` 实包结构与 512K/734K 字节补丁校验（1.5.25 / 2.38.0 未在 macOS 实机签名运行） |
 | macOS | Universal Mach-O | 暂不支持 | 解析器只支持薄格式 Mach-O（可用 lipo 提取单架构薄格式文件） |
 
 适用与否以本机后端的结构检查结果为准，不能保证所有版本。表中的客户端是预期范围，不代表每种安装布局均已实测。
@@ -85,7 +85,7 @@ Linux 通过 /proc/PID/exe 匹配所选后端真实路径，避免长进程名�
 
 所有系统先检查当前用户主目录下的 .gemini/bin、.local/bin 及 PATH，再检查以下目录中名称含 Antigravity 的产品：
 
-- Windows：LOCALAPPDATA/Programs、ProgramFiles、ProgramFiles(x86)。
+- Windows：LOCALAPPDATA/agy/bin（`agy.exe`），以及 LOCALAPPDATA/Programs、ProgramFiles、ProgramFiles(x86)。
 - macOS：/Applications、~/Applications。
 - Linux：/opt、/usr/share、/usr/lib、~/.local/share。
 
@@ -156,7 +156,7 @@ python3 scripts/verify_session.py --db /实际路径/session.db
 - [ARM64 维护说明](https://github.com/lmxxf/antigravity-context-fix/blob/main/arm-linux/readme.md)
 - [原始文章](https://github.com/lmxxf/ai-theorys-study/blob/main/wechat/340-A.md)
 
-上游的绝对地址只适用于对应构建。这里通过 Go pclntab 重找函数、从 getter 解码部分字段，支持普通地址移动，以及1.4.7那类 max_token_limit +16 → +12；ARM64 模型 getter 兼容 LDR / LDRSW，x86_64 与 ARM64 的配置出口及预算赋值均兼容 1.4.12 与 1.5.0 的两种编译器布局。
+上游的绝对地址只适用于对应构建。这里通过 Go pclntab 重找函数、从 getter 解码部分字段，支持普通地址移动，以及1.4.7那类 max_token_limit +16 → +12；ARM64 模型 getter 兼容 LDR / LDRSW，x86_64 与 ARM64 的配置出口及预算赋值均兼容 1.4.12 与 1.5.0 的两种编译器布局。同时兼容 `agy` 1.5.25 / Desktop 2.38.0 起引入的 `internal/hooks/hooks.checkpointNeeded` 路径变更、`workflowSpecFromParsed` 单文件阈值位置，以及 `applyTruncation`（含 x86_64 下 `xor edi, edi` 调用点布局）。
 
 **不保证所有未来版本。** 函数名、Go 表格式、指令模式、模型编号、返回约定及数据库字段仍有假设；ARM64 外层 checkpoint 指针目前要求 +16；ARM64 入口校验同时接受带 `SUB` 与不带 `SUB` 的两种栈检查布局，无法识别的入口在没有备份清单或可信备份佐证时一律拒绝。跳板宿主按构建现场挑选：若某构建里所有 `(*CheckpointConfig).*` 方法都被调用或规模不足，脚本会拒绝修改并列出被拒原因，**不会**退回老方案去短路 `hooks.checkpointNeeded`。变化超出模式时需要适配，不能删除校验或试填旧偏移；结构匹配不能替代真实请求测试。
 

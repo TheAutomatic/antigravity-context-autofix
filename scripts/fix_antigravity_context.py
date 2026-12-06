@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Automatic Go pclntab locator and context/rules patcher for Antigravity:
-- Supports Windows x86_64 PE (agy.exe for Antigravity IDE + CLI, language_server.exe for Antigravity Desktop)
+- Supports Windows x86_64 and ARM64 PE (agy.exe for Antigravity IDE + CLI, language_server.exe for Antigravity Desktop)
 - Supports macOS ARM64 and x86_64 Mach-O (agy / language_server), with ad-hoc signing before replacement
 - Supports Linux x86_64 ELF and Linux ARM64 (aarch64) ELF (agy / language_server)
 - Zero third-party dependencies (Python 3 standard library only)
@@ -11,8 +11,8 @@ What it patches (dynamically located via Go 1.20+ pclntab & getter instruction d
    (*CheckpointConfig) setter (SetSessionSummaryPromptOverride first, then any uncalled Set* method)
 2. that setter -> returns at entry; hosts the universal 1M context trampoline
    Sets max_token_limit to the selected budget after the feature config merge while keeping hooks.checkpointNeeded and ClampCheckpointConfigForModelInfo intact
-3. readGlobalRules / parseRuleFile / convertSkillPath -> per-file byte limit 24000 -> 1048576 (1 MiB)
-4. computeTruncatedCustomizations -> rules & customizations token budgets 20000 -> 131072 tokens
+3. readGlobalRules / parseRuleFile / convertSkillPath (or workflowSpecFromParsed in 1.5.25+/2.38+) -> per-file byte limit 24000 -> 1048576 (1 MiB)
+4. computeTruncatedCustomizations (or applyTruncation in 1.5.25+) -> rules & customizations token budgets 20000 -> 131072 tokens
 """
 
 from __future__ import annotations
@@ -42,6 +42,18 @@ TARGET_FUNCS = {
     "parseRuleFile": "google3/third_party/jetski/cortex/customizations/customizations.(*Manager).parseRuleFile",
     "convertSkillPath": "google3/third_party/jetski/cortex/customizations/customizations.convertSkillPath",
     "computeTruncated": "google3/third_party/jetski/cortex/customizations/customizations.(*Manager).computeTruncatedCustomizations",
+}
+
+TARGET_FUNC_ALIASES = {
+    "checkpointNeeded": (
+        "google3/third_party/oneharness/internal/hooks/hooks.checkpointNeeded",
+    ),
+    "convertSkillPath": (
+        "google3/third_party/jetski/cortex/customizations/customizations.workflowSpecFromParsed",
+    ),
+    "computeTruncated": (
+        "google3/third_party/jetski/cortex/customizations/customizations.(*Manager).applyTruncation",
+    ),
 }
 
 # The trampoline overwrites one unreferenced function entry and 46 (x86_64)
@@ -349,6 +361,9 @@ def _resolve_elf_rela_text_base(img: BinaryImage, total_len: int, exec_ranges: l
 def locate_go_functions(img: BinaryImage):
     magic = b"\xf1\xff\xff\xff\x00\x00\x01\x08" if img.arch == "x86_64" else b"\xf1\xff\xff\xff\x00\x00\x04\x08"
     want_rev = {v: k for k, v in TARGET_FUNCS.items()}
+    for k, aliases in TARGET_FUNC_ALIASES.items():
+        for alias in aliases:
+            want_rev[alias] = k
     data = img.data
     pos = 0
     while True:
@@ -389,15 +404,46 @@ def locate_go_functions(img: BinaryImage):
                     cur = at + 1
             return None, hint
 
-        found = {}
-        for k, sym in TARGET_FUNCS.items():
+        def lookup_symbol(sym: str):
             at = data.find(b"\x00" + sym.encode() + b"\x00", names_base - 1, names_end)
             if at == -1 and data.startswith(sym.encode() + b"\x00", names_base):
                 at = names_base - 1
-            if at != -1:
-                bounds, _ = lookup_name_off((at + 1) - names_base)
+            if at == -1:
+                return None
+            bounds, _ = lookup_name_off((at + 1) - names_base)
+            return bounds
+
+        found = {}
+        extra_found = {}
+        ambiguous = {}
+        for k, primary_sym in TARGET_FUNCS.items():
+            candidates = (primary_sym,) + TARGET_FUNC_ALIASES.get(k, ())
+            matches = []
+            for sym in candidates:
+                bounds = lookup_symbol(sym)
                 if bounds is not None:
-                    found[k] = bounds
+                    matches.append((sym, bounds))
+            if k == "convertSkillPath":
+                if matches:
+                    extra_entries = {}
+                    conflict = False
+                    for extra_sym, extra_bounds in matches[1:]:
+                        extra_key = extra_sym.rsplit(".", 1)[-1]
+                        if extra_key in TARGET_FUNCS or extra_key in extra_entries:
+                            conflict = True
+                            break
+                        extra_entries[extra_key] = (extra_sym, extra_bounds)
+                    if conflict:
+                        ambiguous[k] = [s for s, _ in matches]
+                    else:
+                        found[k] = matches[0]
+                        extra_found.update(extra_entries)
+            elif len(matches) == 1:
+                found[k] = matches[0]
+            elif len(matches) > 1:
+                ambiguous[k] = [s for s, _ in matches]
+        if ambiguous and len(found) + len(ambiguous) == len(TARGET_FUNCS):
+            raise RuntimeError(f"Ambiguous Go symbols in pclntab: {ambiguous}")
 
         hosts = {}
         if len(found) == len(TARGET_FUNCS):
@@ -420,13 +466,9 @@ def locate_go_functions(img: BinaryImage):
                         hosts[name] = bounds
                 m_pos = s_end + 1
             for fb_sym in HOST_FALLBACK_SYMBOLS:
-                at = data.find(b"\x00" + fb_sym.encode() + b"\x00", names_base - 1, names_end)
-                if at == -1 and data.startswith(fb_sym.encode() + b"\x00", names_base):
-                    at = names_base - 1
-                if at != -1:
-                    bounds, _ = lookup_name_off((at + 1) - names_base)
-                    if bounds is not None:
-                        hosts[fb_sym] = bounds
+                bounds = lookup_symbol(fb_sym)
+                if bounds is not None:
+                    hosts[fb_sym] = bounds
         if len(found) == len(TARGET_FUNCS):
             go_text_va = text_start
             if go_text_va == 0:
@@ -474,8 +516,10 @@ def locate_go_functions(img: BinaryImage):
             if go_text_va == 0:
                 raise RuntimeError("Found pclntab but could not resolve Go text base VA from moduledata")
             funcs = {}
-            for k, (s_off, e_off) in found.items():
-                funcs[k] = describe_function(img, go_text_va, TARGET_FUNCS[k], s_off, e_off)
+            for k, (sym, (s_off, e_off)) in found.items():
+                funcs[k] = describe_function(img, go_text_va, sym, s_off, e_off)
+            for k, (sym, (s_off, e_off)) in extra_found.items():
+                funcs[k] = describe_function(img, go_text_va, sym, s_off, e_off)
             return idx, go_text_va, funcs, hosts
     raise RuntimeError(f"Could not locate the {len(TARGET_FUNCS)} required Go functions in pclntab")
 
@@ -661,6 +705,39 @@ def choose_trampoline_host(img: BinaryImage, funcs: dict, hosts: dict, go_text_v
         + ("; ".join(rejected[:4]) or "none present") + ")")
 
 
+def _find_skill_limit_site(funcs: dict, fbytes, pat_before: bytes, pat_after: bytes, step: int, desc: str):
+    skill_keys = ["convertSkillPath"]
+    for alias in TARGET_FUNC_ALIASES.get("convertSkillPath", ()):
+        alias_key = alias.rsplit(".", 1)[-1]
+        if alias_key not in skill_keys:
+            skill_keys.append(alias_key)
+    skill_candidates = []
+    seen_skill_syms = set()
+    for sk in skill_keys:
+        if sk in funcs and funcs[sk]["symbol"] not in seen_skill_syms:
+            seen_skill_syms.add(funcs[sk]["symbol"])
+            skill_candidates.append(sk)
+    pat_len = len(pat_before)
+    skill_matches = []
+    for sk in skill_candidates:
+        fb = fbytes(sk)
+        for rel in range(0, len(fb) - (pat_len - 1), step):
+            if fb[rel : rel + pat_len] in (pat_before, pat_after):
+                skill_matches.append((sk, rel))
+    if len(skill_matches) != 1:
+        searched = "/".join(funcs[sk]["symbol"].rsplit(".", 1)[-1] for sk in skill_candidates) or "skill parser"
+        raise RuntimeError(f"Expected 1 occurrence of {desc} in {searched}, found {len(skill_matches)}")
+    sk, rel = skill_matches[0]
+    f_skill = funcs[sk]
+    return (
+        f_skill["symbol"].rsplit(".", 1)[-1],
+        f_skill["va_start"] + rel,
+        f_skill["file_start"] + rel,
+        pat_before,
+        pat_after,
+    )
+
+
 def build_x86_64_plan(img: BinaryImage, funcs: dict, context_limit=DEFAULT_CONTEXT_LIMIT):
     data = img.data
 
@@ -763,20 +840,23 @@ def build_x86_64_plan(img: BinaryImage, funcs: dict, context_limit=DEFAULT_CONTE
 
     # 3. Single-file rule/skill limit: 24000 -> 1048576
     rule_sites = []
-    for k in ("readGlobalRules", "parseRuleFile", "convertSkillPath"):
+    pat_before = b"\xb9\xc0\x5d\x00\x00"
+    pat_after = b"\xb9\x00\x00\x10\x00"
+    for k in ("readGlobalRules", "parseRuleFile"):
         fb = fbytes(k)
         f_info = funcs[k]
-        pat_before = b"\xb9\xc0\x5d\x00\x00"
-        pat_after = b"\xb9\x00\x00\x10\x00"
         idxs = [i for i in range(len(fb) - 4) if fb[i : i + 5] in (pat_before, pat_after)]
         if len(idxs) != 1:
             raise RuntimeError(f"Expected 1 occurrence of 24000/1048576 mov ecx in {k}, found {len(idxs)}")
         rel = idxs[0]
         rule_sites.append((k, f_info["va_start"] + rel, f_info["file_start"] + rel, pat_before, pat_after))
 
+    rule_sites.append(_find_skill_limit_site(funcs, fbytes, pat_before, pat_after, 1, "24000/1048576 mov ecx"))
+
     # 4. Aggregate token budgets: 20000 -> 131072
     fb_trunc = fbytes("computeTruncated")
     f_trunc = funcs["computeTruncated"]
+    trunc_label = f_trunc["symbol"].rsplit(".", 1)[-1]
     r9_zero_before = b"\x41\xb9\x00\x00\x00\x00"
     r9_def_before = b"\x41\xb9\x20\x4e\x00\x00"
     r9_after = b"\x41\xb9\x00\x00\x02\x00"
@@ -794,7 +874,7 @@ def build_x86_64_plan(img: BinaryImage, funcs: dict, context_limit=DEFAULT_CONTE
         if fb_trunc[i : i + 9] in (edx_zero_before, edx_after)
     ]
     if len(r9_pair_idxs) != 1 or len(edx_idxs) != 1:
-        raise RuntimeError("Could not find 0x4e20 default assignments in computeTruncatedCustomizations")
+        raise RuntimeError(f"Could not find 0x4e20 default assignments in {trunc_label}")
     r9_rel = r9_pair_idxs[0]
     idx_r9 = r9_rel + 11
     edx_rel = edx_idxs[0]
@@ -811,19 +891,21 @@ def build_x86_64_plan(img: BinaryImage, funcs: dict, context_limit=DEFAULT_CONTE
         budget1_after = b"\xbb\x00\x00\x02\x00\x66\x90"
         budget2_before = b"\x8b\x84\x24" + disp_a
         budget2_after = b"\xb8\x00\x00\x02\x00\x66\x90"
-        call_matches = [
-            i for i in range(len(fb_trunc) - 18)
-            if fb_trunc[i : i + 7] in (budget1_before, budget1_after)
-            and fb_trunc[i + 7 : i + 10] == b"\x48\x89\xc1"
-            and fb_trunc[i + 10 : i + 17] in (budget2_before, budget2_after)
-            and fb_trunc[i + 17] == 0xE8
-        ]
+        call_matches = []
+        for mid in (b"\x48\x89\xc1", b"\x48\x89\xc1\x31\xff"):
+            mid_len = len(mid)
+            for i in range(len(fb_trunc) - (18 + mid_len)):
+                if (fb_trunc[i : i + 7] in (budget1_before, budget1_after)
+                        and fb_trunc[i + 7 : i + 7 + mid_len] == mid
+                        and fb_trunc[i + 7 + mid_len : i + 14 + mid_len] in (budget2_before, budget2_after)
+                        and fb_trunc[i + 14 + mid_len] == 0xE8):
+                    call_matches.append((i, i + 7 + mid_len))
         if len(call_matches) != 1:
-            raise RuntimeError(f"Expected 1 budget call-site match in computeTruncatedCustomizations, found {len(call_matches)}")
-        c_rel = call_matches[0]
+            raise RuntimeError(f"Expected 1 budget call-site match in {trunc_label}, found {len(call_matches)}")
+        c_rel, b2_rel = call_matches[0]
         budget_sites = [
             ("customizations_budget", "customizations token budget -> 131072", c_rel, budget1_before, budget1_after),
-            ("rules_budget", "rules token budget -> 131072", c_rel + 10, budget2_before, budget2_after),
+            ("rules_budget", "rules token budget -> 131072", b2_rel, budget2_before, budget2_after),
         ]
     elif store_r9_disp8 != -1 and store_edx_disp8 != -1:
         # In 1.5.0+, the stack slots use disp8 (4-byte movs before the call), so a 5-byte mov reg, 0x20000
@@ -878,7 +960,7 @@ def build_x86_64_plan(img: BinaryImage, funcs: dict, context_limit=DEFAULT_CONTE
     for b_name, b_desc, b_rel, b_bef, b_aft in budget_sites:
         changes.append({
             "name": b_name,
-            "purpose": f"computeTruncatedCustomizations: {b_desc}",
+            "purpose": f"{trunc_label}: {b_desc}",
             "va": hex(f_trunc["va_start"] + b_rel),
             "offset": hex(f_trunc["file_start"] + b_rel),
             "before": b_bef.hex(),
@@ -972,19 +1054,22 @@ def build_arm64_plan(img: BinaryImage, funcs: dict, context_limit=DEFAULT_CONTEX
     tramp_after = struct.pack(f"<{len(tramp_insns)}I", *tramp_insns)
 
     rule_sites = []
-    for k in ("readGlobalRules", "parseRuleFile", "convertSkillPath"):
+    pat_before = struct.pack("<I", 0xD28BB802)
+    pat_after = struct.pack("<I", 0xD2A00202)
+    for k in ("readGlobalRules", "parseRuleFile"):
         fb = fbytes(k)
         f_info = funcs[k]
-        pat_before = struct.pack("<I", 0xD28BB802)
-        pat_after = struct.pack("<I", 0xD2A00202)
         idxs = [i for i in range(0, len(fb) - 3, 4) if fb[i : i + 4] in (pat_before, pat_after)]
         if len(idxs) != 1:
             raise RuntimeError(f"Expected 1 occurrence of mov x2, #24000 in {k}, found {len(idxs)}")
         rel = idxs[0]
         rule_sites.append((k, f_info["va_start"] + rel, f_info["file_start"] + rel, pat_before, pat_after))
 
+    rule_sites.append(_find_skill_limit_site(funcs, fbytes, pat_before, pat_after, 4, "mov x2, #24000"))
+
     fb_trunc = fbytes("computeTruncated")
     f_trunc = funcs["computeTruncated"]
+    trunc_label = f_trunc["symbol"].rsplit(".", 1)[-1]
     budget_sites = []
     for off in range(0x10, len(fb_trunc) - 3, 4):
         insn = struct.unpack_from("<I", fb_trunc, off)[0]
@@ -997,7 +1082,7 @@ def build_arm64_plan(img: BinaryImage, funcs: dict, context_limit=DEFAULT_CONTEX
                 budget_sites.append((off - 0x10, struct.pack("<I", ldrsw_rd), struct.pack("<I", mov_131072), f"reg_x{rd}_cfg"))
                 budget_sites.append((off, struct.pack("<I", mov_20000), struct.pack("<I", mov_131072), f"reg_x{rd}_def"))
     if len(budget_sites) != 4:
-        raise RuntimeError(f"Expected 4 budget sites in ARM64 computeTruncatedCustomizations, found {len(budget_sites)}")
+        raise RuntimeError(f"Expected 4 budget sites in ARM64 {trunc_label}, found {len(budget_sites)}")
 
     changes = [
         {
@@ -1041,7 +1126,7 @@ def build_arm64_plan(img: BinaryImage, funcs: dict, context_limit=DEFAULT_CONTEX
     for rel, b_bef, b_aft, tag in budget_sites:
         changes.append({
             "name": f"budget_{tag}",
-            "purpose": f"computeTruncatedCustomizations ({tag}): token budget -> 131072",
+            "purpose": f"{trunc_label} ({tag}): token budget -> 131072",
             "va": hex(f_trunc["va_start"] + rel),
             "offset": hex(f_trunc["file_start"] + rel),
             "before": b_bef.hex(),
@@ -1338,7 +1423,9 @@ def discover_default_targets() -> list[Path]:
             candidates.extend(Path(entry) / name for name in names)
     roots = []
     if sys.platform == "win32":
-        roots.append(Path(os.environ.get("LOCALAPPDATA", str(home / "AppData/Local"))) / "Programs")
+        local_app_data = Path(os.environ.get("LOCALAPPDATA") or str(home / "AppData/Local"))
+        candidates.append(local_app_data / "agy/bin" / names[0])
+        roots.append(local_app_data / "Programs")
         for key in ("ProgramFiles", "ProgramFiles(x86)"):
             if os.environ.get(key):
                 roots.append(Path(os.environ[key]))

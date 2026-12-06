@@ -14,7 +14,7 @@ import fix_antigravity_context as f
 def _build_pie_elf(*, machine=62, text=0x1000, total_len=0x8000,
                    with_pcheader=True, extra_pair=False, ambiguous=False,
                    ambiguous_weak=False, pad_relocations=0, use_pt_dynamic=False,
-                   extra_rels=(), raw_data_trap=None, rela_in_load=True):
+                   extra_rels=(), raw_data_trap=None, rela_in_load=True, symbols=None):
     """Return (elf_bytes, expected_text_va).
 
     Layout (file offsets == VAs):
@@ -101,7 +101,8 @@ def _build_pie_elf(*, machine=62, text=0x1000, total_len=0x8000,
     struct.pack_into('<I', data, ftab + nfunc * 8, total_len)
     names = pcln + funcname_off
     cursor = names + 1
-    for idx, sym in enumerate(f.TARGET_FUNCS.values()):
+    sym_list = tuple(f.TARGET_FUNCS.values()) if symbols is None else tuple(symbols)
+    for idx, sym in enumerate(sym_list):
         name_off = cursor - names
         data[cursor:cursor + len(sym) + 1] = sym.encode() + b'\x00'
         cursor += len(sym) + 1
@@ -225,6 +226,37 @@ class PieElfTextBaseTests(unittest.TestCase):
         with_real_ptr = bytearray(elf_in_load)
         struct.pack_into('<Q', with_real_ptr, 0x19400, unaligned_va)
         self.assertTrue(f.stored_address_present(f.BinaryImage(bytes(with_real_ptr)), unaligned_va))
+
+    def test_locate_go_functions_resolves_1525_symbol_aliases(self):
+        new_chk = f.TARGET_FUNC_ALIASES['checkpointNeeded'][0]
+        new_skill = f.TARGET_FUNC_ALIASES['convertSkillPath'][0]
+        new_trunc = f.TARGET_FUNC_ALIASES['computeTruncated'][0]
+        syms = [
+            new_chk if k == 'checkpointNeeded' else (new_trunc if k == 'computeTruncated' else v)
+            for k, v in f.TARGET_FUNCS.items()
+        ] + [new_skill]
+        elf, text = _build_pie_elf(symbols=syms)
+        _, go_text_va, funcs, _ = f.locate_go_functions(f.BinaryImage(elf))
+        self.assertEqual(go_text_va, text)
+        self.assertEqual(funcs['checkpointNeeded']['symbol'], new_chk)
+        self.assertEqual(funcs['convertSkillPath']['symbol'], f.TARGET_FUNCS['convertSkillPath'])
+        self.assertEqual(funcs['workflowSpecFromParsed']['symbol'], new_skill)
+        self.assertEqual(funcs['computeTruncated']['symbol'], new_trunc)
+
+        # Also works if convertSkillPath itself is removed and only workflowSpecFromParsed remains.
+        syms_only_workflow = [new_skill if s == f.TARGET_FUNCS['convertSkillPath'] else s for s in syms[:-1]]
+        elf2, _ = _build_pie_elf(symbols=syms_only_workflow)
+        _, _, funcs2, _ = f.locate_go_functions(f.BinaryImage(elf2))
+        self.assertEqual(funcs2['convertSkillPath']['symbol'], new_skill)
+        self.assertNotIn('workflowSpecFromParsed', funcs2)
+
+    def test_locate_go_functions_rejects_ambiguous_non_skill_aliases(self):
+        for key in ('checkpointNeeded', 'computeTruncated'):
+            with self.subTest(key=key):
+                syms = list(f.TARGET_FUNCS.values()) + [f.TARGET_FUNC_ALIASES[key][0]]
+                elf, _ = _build_pie_elf(symbols=syms)
+                with self.assertRaisesRegex(RuntimeError, 'Ambiguous Go symbols'):
+                    f.locate_go_functions(f.BinaryImage(elf))
 
 
 if __name__ == '__main__':

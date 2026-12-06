@@ -110,14 +110,23 @@ class StatusTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
             windows = home / 'Local/Programs/Antigravity/resources/bin/language_server.exe'
+            windows_cli = home / 'Local/agy/bin/agy.exe'
+            windows_fallback_desktop = home / 'AppData/Local/Programs/Antigravity/resources/bin/language_server.exe'
+            windows_fallback_cli = home / 'AppData/Local/agy/bin/agy.exe'
             mac = home / 'Applications/Antigravity.app/Contents/Resources/bin/language_server_macos_arm'
-            for path in (windows, mac):
-                path.parent.mkdir(parents=True)
+            for path in (windows, windows_cli, windows_fallback_desktop, windows_fallback_cli, mac):
+                path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b'test')
-            with patch.object(Path, 'home', return_value=home), patch.dict(os.environ, {'PATH': '', 'LOCALAPPDATA': str(home / 'Local')}):
-                with patch('sys.platform', 'win32'):
-                    self.assertIn(windows.resolve(), f.discover_default_targets())
-                with patch('sys.platform', 'darwin'):
+            with patch.object(Path, 'home', return_value=home):
+                with patch.dict(os.environ, {'PATH': '', 'LOCALAPPDATA': str(home / 'Local')}), patch('sys.platform', 'win32'):
+                    discovered = f.discover_default_targets()
+                    self.assertIn(windows.resolve(), discovered)
+                    self.assertIn(windows_cli.resolve(), discovered)
+                with patch.dict(os.environ, {'PATH': '', 'LOCALAPPDATA': ''}), patch('sys.platform', 'win32'):
+                    discovered_fallback = f.discover_default_targets()
+                    self.assertIn(windows_fallback_desktop.resolve(), discovered_fallback)
+                    self.assertIn(windows_fallback_cli.resolve(), discovered_fallback)
+                with patch.dict(os.environ, {'PATH': '', 'LOCALAPPDATA': str(home / 'Local')}), patch('sys.platform', 'darwin'):
                     self.assertIn(mac.resolve(), f.discover_default_targets())
 
     def test_process_retry_and_cancel(self):
